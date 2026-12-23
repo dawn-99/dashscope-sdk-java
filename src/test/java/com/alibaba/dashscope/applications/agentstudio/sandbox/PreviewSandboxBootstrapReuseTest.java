@@ -7,13 +7,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.alibaba.dashscope.applications.agentstudio.sandbox.internal.PlatformHttp;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.template.OfficialImage;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -151,6 +155,107 @@ class PreviewSandboxBootstrapReuseTest {
                 "",
                 "",
                 ""));
+    assertEquals(0, server.getRequestCount());
+  }
+
+  private SandboxConnection hermesConnection() {
+    // server.url() reverse-resolves to "localhost"; the validator wants literal 127.0.0.1.
+    return new SandboxConnection(
+        "example.com",
+        "http://127.0.0.1:" + server.getPort() + "/",
+        "envd-token",
+        "traffic-1",
+        null);
+  }
+
+  private static PreviewSandboxBootstrap.Route prepareHermes(SandboxConnection connection)
+      throws IOException, InterruptedException {
+    return PreviewSandboxBootstrap.prepare(
+        "sbx-1", connection, OfficialImage.HERMES, true, "", "", "", "");
+  }
+
+  @Test
+  void hermesRouteEnsuresTheDashboardAndSignsInWithTheInstancePassword() throws Exception {
+    server.enqueue(processStartResponse("HERMES_WEB_READY\n"));
+    server.enqueue(new MockResponse().setBody("unit-password-0123456789\n"));
+    PreviewSandboxBootstrap.Route route = prepareHermes(hermesConnection());
+    // Only the initializer and the password read reach envd.
+    assertEquals(2, server.getRequestCount());
+    RecordedRequest ensure = server.takeRequest();
+    assertEquals("/process.Process/Start", ensure.getRequestUrl().encodedPath());
+    // The Connect-RPC frame prefix is one flag byte and a four-byte length.
+    Buffer processBody = ensure.getBody();
+    processBody.skip(5);
+    JsonNode process = PlatformHttp.JSON.readTree(processBody.readUtf8()).path("process");
+    assertEquals("python3", process.path("cmd").asText());
+    assertEquals(
+        "/home/user/.bailian-hermes/initialize.py", process.path("args").get(0).asText());
+    assertEquals("--web-ui", process.path("args").get(1).asText());
+    RecordedRequest file = server.takeRequest();
+    assertEquals("GET", file.getMethod());
+    assertEquals("/files", file.getRequestUrl().encodedPath());
+    assertEquals(
+        "/home/user/.bailian-hermes/web-password", file.getRequestUrl().queryParameter("path"));
+    assertEquals("user", file.getRequestUrl().queryParameter("username"));
+    assertEquals("envd-token", file.getHeader("X-Access-Token"));
+    assertEquals("traffic-1", file.getHeader("E2B-Traffic-Access-Token"));
+    // Nothing else needs envd once the password has been read.
+    assertNull(route.bootstrap());
+    assertEquals("https://9119-sbx-1.example.com/", route.upstream().toString());
+    assertEquals("", route.loginToken());
+    assertEquals(
+        Collections.singletonMap("e2b-traffic-access-token", "traffic-1"), route.headers());
+    // The proxy signs in instead of probing a health path, which would select its media mode.
+    assertFalse(route.media());
+    assertEquals("", route.healthPath());
+    assertFalse(route.openClaw());
+    Map<String, String> login = new LinkedHashMap<>();
+    login.put("provider", "basic");
+    login.put("username", "bailian");
+    login.put("password", "unit-password-0123456789");
+    assertEquals(login, route.passwordLogin());
+    assertFalse(route.toString().contains("unit-password-0123456789"));
+  }
+
+  @Test
+  void hermesRouteRejectsUninitializedDashboardAndInvalidPassword() throws Exception {
+    SandboxConnection connection = hermesConnection();
+    server.enqueue(processStartResponse("BAILIAN_HERMES_READY\n"));
+    IOException uninitialized =
+        assertThrows(IOException.class, () -> prepareHermes(connection));
+    assertEquals(
+        "Hermes Web UI is not initialized; recreate the Sandbox", uninitialized.getMessage());
+    server.enqueue(processStartResponse("HERMES_WEB_READY\n"));
+    server.enqueue(new MockResponse().setBody("short\n"));
+    assertEquals(
+        "Invalid Hermes Web UI credential",
+        assertThrows(IOException.class, () -> prepareHermes(connection)).getMessage());
+    server.enqueue(processStartResponse("HERMES_WEB_READY\n"));
+    server.enqueue(new MockResponse().setBody("has spaces and is long enough\n"));
+    assertThrows(IOException.class, () -> prepareHermes(connection));
+    // No password file is read after an initializer failure: one request for the first attempt,
+    // two for each of the others.
+    assertEquals(5, server.getRequestCount());
+  }
+
+  @Test
+  void hermesRouteRequiresTheConnectionAndTrafficTokenBeforeEnvd() {
+    String envd = "http://127.0.0.1:" + server.getPort() + "/";
+    assertThrows(
+        IOException.class,
+        () ->
+            prepareHermes(new SandboxConnection(null, envd, "envd-token", "traffic-1", null)));
+    assertThrows(
+        IOException.class,
+        () ->
+            prepareHermes(new SandboxConnection("example.com", null, null, "traffic-1", null)));
+    IOException tokenless =
+        assertThrows(
+            IOException.class,
+            () ->
+                prepareHermes(
+                    new SandboxConnection("example.com", envd, "envd-token", null, null)));
+    assertEquals("Protected Sandbox returned no traffic access token", tokenless.getMessage());
     assertEquals(0, server.getRequestCount());
   }
 }

@@ -298,6 +298,26 @@ class SandboxMockTest {
     assertFalse(OfficialImage.DEEPSEEK_HARNESS.isMedia());
     assertTrue(OfficialImage.DEEPSEEK_HARNESS.supportsWebUi());
     assertNotNull(LaunchRequest.image(OfficialImage.OPENCLAW).build());
+    // Hermes is selected by the platform like the media images but keeps the Harness model rules.
+    assertFalse(OfficialImage.HERMES.supportsAgent());
+    assertThrows(IllegalArgumentException.class, () -> LaunchRequest.image(OfficialImage.HERMES));
+    assertFalse(OfficialImage.HERMES.isMedia());
+    assertTrue(OfficialImage.HERMES.isHermes());
+    assertTrue(OfficialImage.HERMES.isServerSelected());
+    assertTrue(OfficialImage.HERMES.supportsWebUi());
+    assertEquals("hermes", OfficialImage.HERMES.harnessType());
+    assertEquals(9119, OfficialImage.HERMES.webUiPort());
+    assertEquals("/api/status", OfficialImage.HERMES.healthPath());
+    for (OfficialImage image :
+        new OfficialImage[] {
+          OfficialImage.CODE_INTERPRETER,
+          OfficialImage.BROWSER,
+          OfficialImage.ALL_IN_ONE,
+          OfficialImage.DEEPSEEK_HARNESS,
+          OfficialImage.OPENCLAW
+        }) {
+      assertFalse(image.isServerSelected());
+    }
     for (OfficialImage image :
         new OfficialImage[] {
           OfficialImage.CODE_INTERPRETER, OfficialImage.BROWSER, OfficialImage.ALL_IN_ONE
@@ -353,6 +373,66 @@ class SandboxMockTest {
       assertNull(template.modelConfig().baseUrl());
       assertEquals(Boolean.TRUE, template.modelConfig().apiKeyConfigured());
     }
+  }
+
+  @Test
+  void hermesTemplateSkipsCatalogAndKeepsHarnessModelRules() throws Exception {
+    int before = server.getRequestCount();
+    json(
+        "{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\",\"imageType\":\"MANAGED\","
+            + "\"harnessType\":\"hermes\",\"modelConfig\":{\"modelName\":\"qwen-max\","
+            + "\"baseUrl\":\"https://model.example/v1\",\"apiKeyConfigured\":true}}");
+    TemplateInfo template =
+        client
+            .templates()
+            .create(
+                TemplateCreateRequest.builder()
+                    .image(OfficialImage.HERMES)
+                    .name("hermes-test")
+                    .cpuCount(2)
+                    .memoryMB(4096)
+                    .modelConfig(
+                        ModelConfig.builder()
+                            .baseUrl("https://model.example/v1")
+                            .modelId("qwen-max")
+                            .apiKey("model-key")
+                            .build())
+                    .build());
+    // No GET /images/hermes: the platform selects the image by harnessType.
+    assertEquals(before + 1, server.getRequestCount());
+    JsonNode body = body(take("POST", SANDBOX + "/v3/templates"));
+    assertEquals("MANAGED", body.path("imageType").asText());
+    assertEquals("hermes", body.path("harnessType").asText());
+    assertEquals(2, body.path("cpuCount").asInt());
+    assertEquals(4096, body.path("memoryMB").asInt());
+    assertFalse(body.has("fromImage"));
+    assertFalse(body.has("imageName"));
+    assertEquals("qwen-max", body.at("/modelConfig/modelName").asText());
+    assertEquals("https://model.example/v1", body.at("/modelConfig/baseUrl").asText());
+    assertEquals("model-key", body.at("/modelConfig/apiKey").asText());
+    assertEquals("tpl-9", template.id());
+    assertEquals("MANAGED", template.imageType());
+    assertEquals("hermes", template.harnessType());
+    assertEquals("https://model.example/v1", template.modelConfig().baseUrl());
+    // Like the other Harness images a model needs its baseUrl; the media rules do not apply.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.HERMES)
+                .name("hermes-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .modelConfig(ModelConfig.builder().modelId("qwen").apiKey("k").build())
+                .build());
+    TemplateCreateRequest.builder()
+        .image(OfficialImage.HERMES)
+        .name("hermes-rules")
+        .cpuCount(2)
+        .memoryMB(4096)
+        .autoPauseTime(Duration.ofMinutes(10))
+        .build();
+    assertEquals(before + 1, server.getRequestCount());
   }
 
   @Test
@@ -485,6 +565,15 @@ class SandboxMockTest {
         IllegalArgumentException.class,
         () -> client.sandboxes().openWebUi(OfficialImage.DEEPSEEK_HARNESS,
             new SandboxWebUi.Options(null, null, null, null, null, null, "qwen", null, null)));
+    // Hermes keeps the Harness model rules and, like media images, needs a spec for its template.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.HERMES,
+            new SandboxWebUi.Options(null, null, null, 2, 1024, null, "qwen", "key", null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.HERMES,
+            new SandboxWebUi.Options(null, null, null, null, null, null, null, null, null)));
     assertEquals(0, server.getRequestCount());
   }
 
@@ -583,6 +672,87 @@ class SandboxMockTest {
                     .sandboxes()
                     .openWebUi(
                         OfficialImage.COMFYUI,
+                        new SandboxWebUi.Options("sbx-1", null, null, null, null, null)));
+    assertEquals("WEB_UI_UNAVAILABLE", tokenless.code());
+    assertEquals("Protected Sandbox returned no traffic access token", tokenless.getMessage());
+    assertEquals(2, server.getRequestCount());
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+  }
+
+  @Test
+  void hermesWebUiCreatesHarnessTemplateAndInstanceWithoutInstanceTimeout() throws Exception {
+    assumeTrue(nodeAvailable());
+    json(
+        "{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\",\"imageType\":\"MANAGED\","
+            + "\"harnessType\":\"hermes\"}");
+    json("{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\",\"status\":\"ready\"}");
+    json(MEDIA_INSTANCE);
+    json(MEDIA_INSTANCE);
+    server.enqueue(new MockResponse().setResponseCode(204));
+    server.enqueue(new MockResponse().setResponseCode(204));
+    // The connection carries no envd URL, so the dashboard password cannot be read; the request
+    // sequence proves the flow up to that point.
+    SandboxApiException error =
+        assertThrows(
+            SandboxApiException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.HERMES,
+                        new SandboxWebUi.Options(
+                            null, null, null, 2, 4096, "https://model.example/v1", "qwen-max",
+                            "model-key", null)));
+    assertEquals("WEB_UI_UNAVAILABLE", error.code());
+    JsonNode template = body(take("POST", SANDBOX + "/v3/templates"));
+    assertEquals("MANAGED", template.path("imageType").asText());
+    assertEquals("hermes", template.path("harnessType").asText());
+    assertEquals(2, template.path("cpuCount").asInt());
+    assertEquals(4096, template.path("memoryMB").asInt());
+    assertEquals("qwen-max", template.at("/modelConfig/modelName").asText());
+    assertEquals("https://model.example/v1", template.at("/modelConfig/baseUrl").asText());
+    assertEquals("model-key", template.at("/modelConfig/apiKey").asText());
+    assertFalse(template.has("timeout"));
+    take("GET", SANDBOX + "/templates/tpl-9/builds/build-9/status");
+    JsonNode create = body(take("POST", SANDBOX + "/sandboxes"));
+    assertEquals("tpl-9", create.path("templateID").asText());
+    // The platform initializes Hermes during creation and owns the instance lifetime.
+    assertFalse(create.has("timeout"));
+    assertEquals("hermes-native-web-preview", create.at("/metadata/purpose").asText());
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+    take("DELETE", SANDBOX + "/sandboxes/sbx-1");
+    take("DELETE", SANDBOX + "/templates/tpl-9");
+    assertEquals(6, server.getRequestCount());
+  }
+
+  @Test
+  void hermesWebUiRejectsPausedOrTokenlessSandboxBeforeStartingProxy() throws Exception {
+    assumeTrue(nodeAvailable());
+    json(
+        "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-1\",\"state\":\"paused\","
+            + "\"domain\":\"example.com\",\"trafficAccessToken\":\"traffic-1\"}");
+    IllegalArgumentException paused =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.HERMES,
+                        new SandboxWebUi.Options("sbx-1", null, null, null, null, null)));
+    assertTrue(paused.getMessage().contains("not running"));
+    json(
+        "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-1\",\"state\":\"running\","
+            + "\"domain\":\"example.com\"}");
+    SandboxApiException tokenless =
+        assertThrows(
+            SandboxApiException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.HERMES,
                         new SandboxWebUi.Options("sbx-1", null, null, null, null, null)));
     assertEquals("WEB_UI_UNAVAILABLE", tokenless.code());
     assertEquals("Protected Sandbox returned no traffic access token", tokenless.getMessage());

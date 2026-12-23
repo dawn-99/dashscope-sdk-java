@@ -42,8 +42,9 @@ import org.junit.jupiter.api.io.TempDir;
  * Spawns the shipped preview.mjs against a local application stub. The media branch
  * forwards a platform-started application: the health probe must carry the traffic token, the
  * application keeps its own cookies and bearer token, pages may send an origin referrer, page
- * navigation revalidates, and downloads keep their filenames. The OpenClaw branch keeps its stricter
- * rules: only the Gateway Token and avatar credentials reach the upstream.
+ * navigation revalidates, and downloads keep their filenames. The Hermes branch signs in with the
+ * application's password form and keeps that session to itself. The OpenClaw branch keeps its
+ * stricter rules: only the Gateway Token and avatar credentials reach the upstream.
  */
 class SandboxWebUiMediaProxyTest {
   private static final File DISCARD = new File(File.separatorChar == '\\' ? "NUL" : "/dev/null");
@@ -76,11 +77,6 @@ class SandboxWebUiMediaProxyTest {
 
   /** Starts the proxy again in media or OpenClaw mode; the OpenClaw mode signs in with its Gateway Token. */
   private void startProxy(boolean media) throws Exception {
-    stopProxy();
-    proxy =
-        new ProcessBuilder("node", "--use-system-ca", script.toString())
-            .redirectError(ProcessBuilder.Redirect.to(DISCARD))
-            .start();
     ObjectNode settings =
         PlatformHttp.JSON
             .createObjectNode()
@@ -91,6 +87,36 @@ class SandboxWebUiMediaProxyTest {
             .put("media", media)
             .put("healthPath", "/system_stats");
     settings.putObject("sandboxHeaders").put("e2b-traffic-access-token", "traffic-1");
+    assertNotNull(startProxy(settings), "the proxy must print its loopback entry");
+  }
+
+  /** Hermes mode: the proxy signs in with the password form the SDK read from the instance. */
+  private String startHermesProxy(String password) throws Exception {
+    ObjectNode settings =
+        PlatformHttp.JSON
+            .createObjectNode()
+            .put("upstream", "http://127.0.0.1:" + upstream.getPort() + "/")
+            .put("loginToken", "")
+            .put("openClaw", false)
+            .put("autoPairOpenClaw", false)
+            .put("media", false)
+            .put("healthPath", "");
+    settings.putObject("sandboxHeaders").put("e2b-traffic-access-token", "traffic-1");
+    settings
+        .putObject("passwordLogin")
+        .put("provider", "basic")
+        .put("username", "bailian")
+        .put("password", password);
+    return startProxy(settings);
+  }
+
+  /** Returns the loopback entry, or null when the proxy refused to serve. */
+  private String startProxy(ObjectNode settings) throws Exception {
+    stopProxy();
+    proxy =
+        new ProcessBuilder("node", "--use-system-ca", script.toString())
+            .redirectError(ProcessBuilder.Redirect.to(DISCARD))
+            .start();
     OutputStream input = proxy.getOutputStream();
     input.write(PlatformHttp.JSON.writeValueAsBytes(settings));
     input.write('\n');
@@ -104,10 +130,12 @@ class SandboxWebUiMediaProxyTest {
     reader.start();
     String address = ready.get(20, TimeUnit.SECONDS);
     output.close();
-    assertNotNull(address, "the proxy must print its loopback entry");
-    assertTrue(address.matches("http://127\\.0\\.0\\.1:[0-9]+/__preview/[A-Za-z0-9_-]+"), address);
-    base = address.substring(0, address.indexOf("/__preview/"));
-    entry = address.substring(base.length());
+    if (address != null) {
+      assertTrue(address.matches("http://127\\.0\\.0\\.1:[0-9]+/__preview/[A-Za-z0-9_-]+"), address);
+      base = address.substring(0, address.indexOf("/__preview/"));
+      entry = address.substring(base.length());
+    }
+    return address;
   }
 
   @AfterEach
@@ -263,6 +291,45 @@ class SandboxWebUiMediaProxyTest {
     assertEquals("no-referrer", page.getHeaderField("Referrer-Policy"));
   }
 
+  @Test
+  void hermesProxySignsInOnceAndKeepsTheApplicationSession() throws Exception {
+    assertNotNull(startHermesProxy("unit-password-0123456789"), "the proxy must sign in first");
+    RecordedRequest login = lastUpstream("/auth/password-login");
+    assertEquals("POST", login.getMethod());
+    assertEquals("traffic-1", login.getHeader("e2b-traffic-access-token"));
+    assertEquals("application/json", login.getHeader("Content-Type"));
+    JsonNode form = PlatformHttp.JSON.readTree(login.getBody().readUtf8());
+    assertEquals("basic", form.path("provider").asText());
+    assertEquals("bailian", form.path("username").asText());
+    assertEquals("unit-password-0123456789", form.path("password").asText());
+    String session = enter();
+    HttpURLConnection page = open(base + "/", "GET");
+    page.setRequestProperty("Cookie", session);
+    page.setRequestProperty("Sec-Fetch-Dest", "document");
+    assertEquals(200, page.getResponseCode());
+    // The application's session never reaches the browser, nor does the browser's cookie reach
+    // the application: only the proxy's signed-in session travels upstream.
+    assertNull(page.getHeaderField("Set-Cookie"));
+    HttpURLConnection api = open(base + "/echo", "GET");
+    api.setRequestProperty("Cookie", session + "; hermes_session=evil");
+    api.setRequestProperty("Sec-Fetch-Dest", "empty");
+    assertEquals(200, api.getResponseCode());
+    assertEquals("hermes_session=xyz",
+        PlatformHttp.JSON.readTree(body(api)).path("cookie").asText());
+    assertEquals(1, countUpstream("/auth/password-login"));
+  }
+
+  @Test
+  void hermesProxyRefusesToServeWhenTheSignInFails() throws Exception {
+    assertNull(startHermesProxy("wrong-password"));
+    RecordedRequest login = lastUpstream("/auth/password-login");
+    assertEquals("POST", login.getMethod());
+    // The proxy holds no session before the sign-in succeeds, so it sends no cookie.
+    assertNull(login.getHeader("Cookie"));
+    assertEquals(1, countUpstream("/auth/password-login"));
+    assertNull(findUpstream("/"));
+  }
+
   private String enter() throws IOException {
     HttpURLConnection connection = open(base + entry, "GET");
     assertEquals(303, connection.getResponseCode());
@@ -329,6 +396,27 @@ class SandboxWebUiMediaProxyTest {
     return request;
   }
 
+  private int countUpstream(String path) {
+    synchronized (seen) {
+      int count = 0;
+      for (RecordedRequest request : seen) {
+        if (path.equals(request.getRequestUrl().encodedPath())) {
+          count++;
+        }
+      }
+      return count;
+    }
+  }
+
+  private static JsonNode loginForm(RecordedRequest request) {
+    try {
+      // Reading consumes the buffer; keep the body intact for the test's own assertions.
+      return PlatformHttp.JSON.readTree(request.getBody().clone().readUtf8());
+    } catch (IOException invalid) {
+      return PlatformHttp.JSON.createObjectNode();
+    }
+  }
+
   private final class ApplicationStub extends Dispatcher {
     @Override
     public MockResponse dispatch(RecordedRequest request) {
@@ -336,6 +424,21 @@ class SandboxWebUiMediaProxyTest {
         seen.add(request);
       }
       String path = request.getRequestUrl().encodedPath();
+      if ("/auth/password-login".equals(path)) {
+        JsonNode form = loginForm(request);
+        boolean signedIn =
+            "POST".equals(request.getMethod())
+                && "traffic-1".equals(request.getHeader("e2b-traffic-access-token"))
+                && "basic".equals(form.path("provider").asText())
+                && "bailian".equals(form.path("username").asText())
+                && "unit-password-0123456789".equals(form.path("password").asText());
+        return signedIn
+            ? new MockResponse()
+                .setResponseCode(200)
+                .addHeader("Set-Cookie", "hermes_session=xyz; Path=/; HttpOnly")
+                .setBody("{}")
+            : new MockResponse().setResponseCode(401);
+      }
       if ("/system_stats".equals(path)) {
         return "traffic-1".equals(request.getHeader("e2b-traffic-access-token"))
             ? new MockResponse().setResponseCode(200).setBody("{}")

@@ -30,6 +30,14 @@ final class PreviewSandboxBootstrap {
   private static final String CREDENTIALS = "/home/user/.dsh/.credentials.yaml";
   private static final String MODEL_PATCH = "/home/user/.dsh/native-web-preview.json";
   private static final String TOKEN_PREFIX = "DSH_WEB_TOKEN=";
+  private static final String HERMES_DIR = "/home/user/.bailian-hermes";
+  private static final String HERMES_PASSWORD = HERMES_DIR + "/web-password";
+  private static final String HERMES_READY = "HERMES_WEB_READY";
+  private static final String HERMES_USERNAME = "bailian";
+  // The platform's initializer owns the dashboard credentials and starts the dashboard
+  // idempotently; the SDK only asks it to ensure it runs.
+  private static final List<String> HERMES_ENSURE =
+      Arrays.asList("python3", HERMES_DIR + "/initialize.py", "--web-ui");
   private static final ObjectReader FRAME_READER =
       PlatformHttp.JSON.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
   private static final String START_WEB =
@@ -89,6 +97,26 @@ final class PreviewSandboxBootstrap {
     private final boolean openClaw;
     private final PreviewSandboxBootstrap bootstrap;
     private final String healthPath;
+    // Login form the proxy submits once to the application's own login; the browser never sees
+    // the application's session.
+    private final Map<String, String> passwordLogin;
+
+    Route(
+        URI upstream,
+        String loginToken,
+        Map<String, String> headers,
+        boolean openClaw,
+        PreviewSandboxBootstrap bootstrap,
+        String healthPath,
+        Map<String, String> passwordLogin) {
+      this.upstream = upstream;
+      this.loginToken = loginToken;
+      this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+      this.openClaw = openClaw;
+      this.bootstrap = bootstrap;
+      this.healthPath = healthPath;
+      this.passwordLogin = Collections.unmodifiableMap(new LinkedHashMap<>(passwordLogin));
+    }
 
     Route(
         URI upstream,
@@ -97,12 +125,7 @@ final class PreviewSandboxBootstrap {
         boolean openClaw,
         PreviewSandboxBootstrap bootstrap,
         String healthPath) {
-      this.upstream = upstream;
-      this.loginToken = loginToken;
-      this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
-      this.openClaw = openClaw;
-      this.bootstrap = bootstrap;
-      this.healthPath = healthPath;
+      this(upstream, loginToken, headers, openClaw, bootstrap, healthPath, Collections.emptyMap());
     }
 
     Route(
@@ -139,6 +162,14 @@ final class PreviewSandboxBootstrap {
       return healthPath;
     }
 
+    /**
+     * Login form for an application with its own password login; empty when the proxy must not sign
+     * in.
+     */
+    Map<String, String> passwordLogin() {
+      return passwordLogin;
+    }
+
     PreviewSandboxBootstrap bootstrap() {
       return bootstrap;
     }
@@ -161,6 +192,9 @@ final class PreviewSandboxBootstrap {
       throws IOException, InterruptedException {
     if (image.isMedia()) {
       return mediaRoute(sandboxId, connection, image);
+    }
+    if (image.isHermes()) {
+      return hermesRoute(sandboxId, connection, image);
     }
     String domain = connection.domain();
     String accessToken = connection.envdAccessToken();
@@ -224,6 +258,61 @@ final class PreviewSandboxBootstrap {
     Map<String, String> headers = new LinkedHashMap<>();
     headers.put("e2b-traffic-access-token", trafficToken);
     return new Route(upstream, "", headers, false, null, image.healthPath());
+  }
+
+  /**
+   * The Hermes dashboard sits behind FC port auth and its own password login. The platform's
+   * initializer stores the password inside the instance; the SDK reads it over envd and the local
+   * proxy signs in with it, so neither the password nor the dashboard session reaches the browser.
+   */
+  private static Route hermesRoute(
+      String sandboxId, SandboxConnection connection, OfficialImage image)
+      throws IOException, InterruptedException {
+    String domain = connection.domain();
+    String envdToken = connection.envdAccessToken();
+    if (domain == null
+        || Java8.isBlank(domain)
+        || envdToken == null
+        || Java8.isBlank(envdToken)) {
+      throw new IOException("Incomplete Sandbox connection information");
+    }
+    String trafficToken = connection.trafficAccessToken();
+    if (trafficToken == null || Java8.isBlank(trafficToken)) {
+      throw new IOException("Protected Sandbox returned no traffic access token");
+    }
+    String host = image.webUiPort() + "-" + sandboxId + "." + domain;
+    URI upstream = endpoint("https://" + host);
+    if (!host.equals(upstream.getHost())) {
+      throw new IOException("Invalid Sandbox Web endpoint");
+    }
+    PreviewSandboxBootstrap bootstrap = new PreviewSandboxBootstrap(sandboxId, connection);
+    try {
+      String output = bootstrap.command(HERMES_ENSURE);
+      if (Arrays.stream(output.split("\r\n|\n|\r")).noneMatch(HERMES_READY::equals)) {
+        throw new IOException("Hermes Web UI is not initialized; recreate the Sandbox");
+      }
+      String password = hermesPassword(bootstrap.readFile(HERMES_PASSWORD));
+      Map<String, String> headers = new LinkedHashMap<>();
+      headers.put("e2b-traffic-access-token", trafficToken);
+      Map<String, String> login = new LinkedHashMap<>();
+      login.put("provider", "basic");
+      login.put("username", HERMES_USERNAME);
+      login.put("password", password);
+      // The proxy signs in instead of probing a health path, which would select its media mode.
+      return new Route(upstream, "", headers, false, null, "", login);
+    } finally {
+      // Nothing else needs envd once the password has been read.
+      bootstrap.close();
+    }
+  }
+
+  private static String hermesPassword(byte[] data) throws IOException {
+    // Bytes outside ASCII decode to a replacement character and fail the pattern below.
+    String value = Java8.strip(new String(data, StandardCharsets.US_ASCII));
+    if (!value.matches("[A-Za-z0-9_-]{16,128}")) {
+      throw new IOException("Invalid Hermes Web UI credential");
+    }
+    return value;
   }
 
   private String startDsh(
@@ -313,6 +402,10 @@ final class PreviewSandboxBootstrap {
         request("files?path=" + PlatformHttp.formEncode(path) + "&username=user")
             .header("Content-Type", "application/octet-stream")
             .method("POST", HttpTransport.bytes(data)));
+  }
+
+  byte[] readFile(String path) throws IOException, InterruptedException {
+    return send(request("files?path=" + PlatformHttp.formEncode(path) + "&username=user"));
   }
 
   String command(List<String> argv) throws IOException, InterruptedException {

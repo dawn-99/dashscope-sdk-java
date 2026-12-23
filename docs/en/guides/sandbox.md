@@ -84,11 +84,13 @@ platform catalog on **every** creation:
 | `ARCREEL` | `arcreel` | no |
 | `TOONFLOW` | `toonflow` | no |
 | `COMFYUI` | `comfyui` | no |
+| `HERMES` | `hermes` | no |
 
-`ARCREEL`, `TOONFLOW` and `COMFYUI` are media application images: the platform picks the image
-from the `harnessType`, so the SDK never queries the catalog and `fromImage` cannot override the
-URL. The platform starts the application and owns the instance lifetime; these images are only
-usable through `openWebUi`, see [Native Web UI](#native-web-ui).
+`ARCREEL`, `TOONFLOW` and `COMFYUI` are media application images and `HERMES` is the Hermes Agent
+dashboard image: the platform picks the image from the `harnessType`, so the SDK never queries the
+catalog and `fromImage` cannot override the URL. The platform initializes these instances and owns
+their lifetime; they are only usable through `openWebUi`, see
+[Native Web UI](#native-web-ui).
 
 `awaitReady(templateId, buildId, wait)` polls build status within a single time budget (each
 HTTP request and poll interval consumes it) and never resubmits the build:
@@ -191,6 +193,26 @@ requires Node plus a real sandbox; model credentials stay optional for booting.
 - The preview proxy forwards the application's own cookies: previews of the same application
   on `127.0.0.1` share its login state, so avoid opening several previews of one media
   application at the same time.
+
+### Hermes
+
+`OfficialImage.HERMES` opens the Hermes dashboard through `openWebUi` as well; it has no hosted
+Agent and no application token:
+
+- The dashboard uses password login. The platform generates the password inside the instance and
+  keeps it there: the SDK reads it over envd and hands it to the local proxy, which signs in, so
+  the browser never receives the password and `previewUrl()` carries no credentials.
+- Passing only the image requires both `cpuCount` and `memoryMB`, like the media applications (or
+  pass `readyTemplateId` / `sandboxId` instead); the platform picks the image from the
+  `harnessType`, so `imageUrl` is rejected.
+- Models follow the Harness images: `modelId` / `modelApiKey` require `modelBaseUrl`; the
+  platform gateway is not used.
+- The instance is initialized inside the create call (model and MCP setup, dashboard start), so
+  the SDK waits at least five minutes; an instance that is not `running` fails immediately and is
+  never resumed or replaced.
+- Reopening an existing instance only needs `sandboxId`. When the dashboard has exited, the SDK
+  restarts it idempotently through the instance's initializer and the login credential stays
+  the same.
 
 ??? example "Full runnable example: SandboxWebUiOpen.java (auto-synced)"
     ```java

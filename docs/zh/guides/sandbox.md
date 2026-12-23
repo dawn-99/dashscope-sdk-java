@@ -80,10 +80,11 @@ try {
 | `ARCREEL` | `arcreel` | 否 |
 | `TOONFLOW` | `toonflow` | 否 |
 | `COMFYUI` | `comfyui` | 否 |
+| `HERMES` | `hermes` | 否 |
 
-`ARCREEL`、`TOONFLOW`、`COMFYUI` 是媒体应用镜像：平台按 `harnessType` 选择镜像，SDK 不查询
-官方目录，因此不能用 `fromImage` 指定镜像 URL。它们的实例由平台启动应用并管理生命周期，
-只能通过 `openWebUi` 使用，见下文[原生 Web UI](#原生-web-ui)。
+`ARCREEL`、`TOONFLOW`、`COMFYUI` 是媒体应用镜像，`HERMES` 是 Hermes Agent 面板镜像：平台按
+`harnessType` 选择镜像，SDK 不查询官方目录，因此不能用 `fromImage` 指定镜像 URL。它们的实例由
+平台初始化并管理生命周期，只能通过 `openWebUi` 使用，见下文[原生 Web UI](#原生-web-ui)。
 
 `awaitReady(templateId, buildId, wait)` 在单一时间预算内轮询构建状态（每次 HTTP 请求与
 轮询间隔共同消耗预算），不会重发构建请求：
@@ -177,6 +178,22 @@ Node 和真实沙箱；模型凭据留空仍可启动。
 - 实例未运行时 SDK 直接报错，不会自动恢复或新建。
 - 预览代理透传应用自身的 Cookie：同一应用在 `127.0.0.1` 上同时打开多个预览时会共享
   登录态，请避免并行打开同一媒体应用的多个预览。
+
+### Hermes
+
+`OfficialImage.HERMES` 同样通过 `openWebUi` 打开 Hermes 面板，没有托管 Agent，也没有应用
+token：
+
+- 面板使用密码登录。密码由平台在实例内生成且只保存在实例中：SDK 经 envd 读取后交给本地
+  代理完成登录，浏览器拿不到该密码，`previewUrl()` 也不含凭据。
+- 只传镜像枚举时与媒体应用一样必须同时传入 `cpuCount` 和 `memoryMB`（或改传
+  `readyTemplateId` / `sandboxId`）；平台按 `harnessType` 选择镜像，不能用 `imageUrl`。
+- 模型配置与 Harness 镜像一致：配置 `modelId` / `modelApiKey` 时必须提供 `modelBaseUrl`，
+  不走平台网关。
+- 实例在创建请求内完成初始化（配置模型与 MCP、启动面板），SDK 至少等待 5 分钟；实例未运行时
+  直接报错，不会自动恢复或新建。
+- 打开已有实例只需 `sandboxId`。面板退出后 SDK 会通过实例内的初始化脚本幂等地重新启动它，
+  登录凭据保持不变。
 
 ??? example "完整可运行示例：SandboxWebUiOpen.java（自动同步）"
     ```java

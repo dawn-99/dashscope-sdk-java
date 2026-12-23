@@ -107,9 +107,9 @@ public final class TemplatesClient {
     if (image == null) {
       return fields;
     }
-    if (image.isMedia()) {
-      // Media images are selected server-side by harnessType; the legacy catalog
-      // lookup only knows the five original images.
+    if (image.isServerSelected()) {
+      // The platform selects these images by harnessType; the legacy catalog
+      // lookup only knows the original Harness images.
       fields.put("harnessType", image.harnessType());
       fields.put("imageType", "MANAGED");
       return fields;

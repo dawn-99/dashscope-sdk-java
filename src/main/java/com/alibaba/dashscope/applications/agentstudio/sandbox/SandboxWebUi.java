@@ -39,8 +39,9 @@ public final class SandboxWebUi implements AutoCloseable {
   /**
    * sandboxId selects an existing instance; readyTemplateId selects or verifies a template. Model
    * fields apply to new instances. OpenClaw auto-pairs by default. cpuCount and memoryMB size the
-   * temporary template of a media image (ArcReel, Toonflow, ComfyUI) when no readyTemplateId is
-   * given; the SDK does not assume a default spec because supported sizes differ per environment.
+   * temporary template of a platform-selected image (ArcReel, Toonflow, ComfyUI, Hermes Agent)
+   * when no readyTemplateId is given; the SDK does not assume a default spec because supported
+   * sizes differ per environment.
    */
   public static final class Options {
     private final String sandboxId;
@@ -164,12 +165,18 @@ public final class SandboxWebUi implements AutoCloseable {
       return imageUrl;
     }
 
-    /** vCPU count of the temporary media template; null when a readyTemplateId is used. */
+    /**
+     * vCPU count of the temporary template of a platform-selected image; null when a
+     * readyTemplateId is used.
+     */
     public Integer cpuCount() {
       return cpuCount;
     }
 
-    /** Memory in MB of the temporary media template; null when a readyTemplateId is used. */
+    /**
+     * Memory in MB of the temporary template of a platform-selected image; null when a
+     * readyTemplateId is used.
+     */
     public Integer memoryMB() {
       return memoryMB;
     }
@@ -290,6 +297,8 @@ public final class SandboxWebUi implements AutoCloseable {
       throw new IllegalArgumentException("This image does not support a native Web UI preview");
     }
     boolean media = image.isMedia();
+    // Platform-selected images are initialized during creation and protected by FC port auth.
+    boolean serverSelected = image.isServerSelected();
 
     Objects.requireNonNull(options, "options");
     String sandboxId = trimmed(options.sandboxId());
@@ -353,9 +362,9 @@ public final class SandboxWebUi implements AutoCloseable {
       modelUrl = PlatformHttp.httpBaseUrl(modelUrl, "modelBaseUrl");
       model = model.isEmpty() ? "qwen3.7-plus" : model;
     }
-    if (media && create && templateId.isEmpty() && cpu == null) {
+    if (serverSelected && create && templateId.isEmpty() && cpu == null) {
       throw new IllegalArgumentException(
-          "cpuCount and memoryMB are required to create a temporary media template; otherwise pass"
+          "cpuCount and memoryMB are required to create a temporary template; otherwise pass"
               + " readyTemplateId");
     }
 
@@ -383,9 +392,9 @@ public final class SandboxWebUi implements AutoCloseable {
                 .metadata(
                     Collections.singletonMap(
                         "purpose", image.imageName() + "-native-web-preview"));
-        if (media) {
-          // Media instances are initialized during creation (up to the platform's startup
-          // timeout); widen this one call and leave the lifetime to the platform.
+        if (serverSelected) {
+          // Platform-selected instances are initialized during creation (up to the platform's
+          // startup timeout); widen this one call and leave the lifetime to the platform.
           resources.sandbox = sandboxes.create(request.build(), mediaCreateTimeout(http));
         } else {
           resources.sandbox = sandboxes.create(request.timeout(Duration.ofHours(1)).build());
@@ -396,7 +405,7 @@ public final class SandboxWebUi implements AutoCloseable {
       if (!create && !templateId.isEmpty() && !templateId.equals(connected.templateId())) {
         throw new IllegalArgumentException("Sandbox does not belong to readyTemplateId");
       }
-      if (media) {
+      if (serverSelected) {
         // The platform never resumes a paused instance here; report instead of returning a link
         // that cannot open.
         if (!"running".equalsIgnoreCase(connected.state())) {
@@ -444,7 +453,10 @@ public final class SandboxWebUi implements AutoCloseable {
     }
   }
 
-  /** At least five minutes: the platform initializes a media instance inside the create call. */
+  /**
+   * At least five minutes: the platform initializes a platform-selected instance inside the
+   * create call.
+   */
   private static Duration mediaCreateTimeout(PlatformHttp http) {
     Duration minimum = Duration.ofSeconds(300);
     return http.requestTimeout.compareTo(minimum) > 0 ? http.requestTimeout : minimum;
@@ -460,7 +472,7 @@ public final class SandboxWebUi implements AutoCloseable {
       String key,
       Integer cpu,
       Integer memory) {
-    if (!image.isMedia()) {
+    if (!image.isServerSelected()) {
       JsonNode compute = agents.templateConfig().path("default_compute");
       cpu = compute.path("cpu").asInt();
       memory = compute.path("memory_mib").asInt();
@@ -574,6 +586,9 @@ public final class SandboxWebUi implements AutoCloseable {
               .put("autoPairOpenClaw", autoPair)
               .put("media", route.media())
               .put("healthPath", route.healthPath());
+      if (!route.passwordLogin().isEmpty()) {
+        settings.set("passwordLogin", PlatformHttp.JSON.valueToTree(route.passwordLogin()));
+      }
       settings.set("sandboxHeaders", PlatformHttp.JSON.valueToTree(route.headers()));
       input.write(PlatformHttp.JSON.writeValueAsBytes(settings));
       input.write('\n');
