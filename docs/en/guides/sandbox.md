@@ -81,6 +81,14 @@ platform catalog on **every** creation:
 | `ALL_IN_ONE` | `all-in-one` | no |
 | `DEEPSEEK_HARNESS` | `deepseek-harness` | yes |
 | `OPENCLAW` | `openclaw` | yes |
+| `ARCREEL` | `arcreel` | no |
+| `TOONFLOW` | `toonflow` | no |
+| `COMFYUI` | `comfyui` | no |
+
+`ARCREEL`, `TOONFLOW` and `COMFYUI` are media application images: the platform picks the image
+from the `harnessType`, so the SDK never queries the catalog and `fromImage` cannot override the
+URL. The platform starts the application and owns the instance lifetime; these images are only
+usable through `openWebUi`, see [Native Web UI](#native-web-ui).
 
 `awaitReady(templateId, buildId, wait)` polls build status within a single time budget (each
 HTTP request and poll interval consumes it) and never resubmits the build:
@@ -165,6 +173,24 @@ are preserved. `previewUrl()` is a one-time browser entry — do not log or pers
 
 The example reads `DASHSCOPE_SANDBOX_ID` / `DASHSCOPE_SANDBOX_TEMPLATE_ID` for reuse and
 requires Node plus a real sandbox; model credentials stay optional for booting.
+
+### Media applications
+
+`openWebUi` behaves differently for `OfficialImage.ARCREEL`, `TOONFLOW` and `COMFYUI`:
+
+- Passing only the image requires both `cpuCount` and `memoryMB`; the SDK assumes no
+  supported sizes. Pass `readyTemplateId` or `sandboxId` to reuse a template or instance.
+- The platform picks the image from the `harnessType`: `imageUrl` is rejected and the images
+  cannot be launched through `agents()`.
+- Models go through the platform gateway: `modelId` / `modelApiKey` are optional, and
+  `modelBaseUrl` must stay empty.
+- The platform starts the instance inside the create call and owns its lifetime; the call can
+  take longer than the client's default request timeout, so the SDK waits at least five
+  minutes. `close()` still releases only the instance and template created by that call.
+- An instance that is not `running` fails immediately; the SDK never resumes or replaces it.
+- The preview proxy forwards the application's own cookies: previews of the same application
+  on `127.0.0.1` share its login state, so avoid opening several previews of one media
+  application at the same time.
 
 ??? example "Full runnable example: SandboxWebUiOpen.java (auto-synced)"
     ```java

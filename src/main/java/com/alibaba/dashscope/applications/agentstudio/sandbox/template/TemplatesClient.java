@@ -107,10 +107,17 @@ public final class TemplatesClient {
     if (image == null) {
       return fields;
     }
+    if (image.isMedia()) {
+      // Media images are selected server-side by harnessType; the legacy catalog
+      // lookup only knows the five original images.
+      fields.put("harnessType", image.harnessType());
+      fields.put("imageType", "MANAGED");
+      return fields;
+    }
     if (image.supportsAgent()) {
       // FC templates use dsh; the deepseek-harness protocol of the managed Agent API stays
       // unchanged.
-      String harnessType = image == OfficialImage.DEEPSEEK_HARNESS ? "dsh" : "openclaw";
+      String harnessType = image.harnessType();
       if (fields.has("harnessType") && !harnessType.equals(fields.path("harnessType").asText())) {
         throw new IllegalArgumentException("harnessType does not match the selected image");
       }

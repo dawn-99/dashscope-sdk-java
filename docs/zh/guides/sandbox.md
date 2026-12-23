@@ -77,6 +77,13 @@ try {
 | `ALL_IN_ONE` | `all-in-one` | 否 |
 | `DEEPSEEK_HARNESS` | `deepseek-harness` | 是 |
 | `OPENCLAW` | `openclaw` | 是 |
+| `ARCREEL` | `arcreel` | 否 |
+| `TOONFLOW` | `toonflow` | 否 |
+| `COMFYUI` | `comfyui` | 否 |
+
+`ARCREEL`、`TOONFLOW`、`COMFYUI` 是媒体应用镜像：平台按 `harnessType` 选择镜像，SDK 不查询
+官方目录，因此不能用 `fromImage` 指定镜像 URL。它们的实例由平台启动应用并管理生命周期，
+只能通过 `openWebUi` 使用，见下文[原生 Web UI](#原生-web-ui)。
 
 `awaitReady(templateId, buildId, wait)` 在单一时间预算内轮询构建状态（每次 HTTP 请求与
 轮询间隔共同消耗预算），不会重发构建请求：
@@ -156,6 +163,20 @@ System.out.println(reply.text());
 
 示例读取 `DASHSCOPE_SANDBOX_ID` / `DASHSCOPE_SANDBOX_TEMPLATE_ID` 实现复用，需要
 Node 和真实沙箱；模型凭据留空仍可启动。
+
+### 媒体应用
+
+对 `OfficialImage.ARCREEL`、`TOONFLOW`、`COMFYUI` 使用 `openWebUi` 时，差异如下：
+
+- 只传镜像枚举时必须同时传入 `cpuCount` 和 `memoryMB`（或改传 `readyTemplateId` /
+  `sandboxId` 复用已有模板或实例）；SDK 不假定各环境支持的规格。
+- 平台按 `harnessType` 选择镜像，不能用 `imageUrl` 指定镜像，也不能用于 `agents()`。
+- 模型走平台网关：`modelId` / `modelApiKey` 可选，`modelBaseUrl` 必须留空。
+- 实例由平台在创建请求内启动并管理生命周期，创建耗时可超过客户端默认的请求超时，
+  SDK 至少等待 5 分钟；`close()` 仍只释放本次新建的实例和模板。
+- 实例未运行时 SDK 直接报错，不会自动恢复或新建。
+- 预览代理透传应用自身的 Cookie：同一应用在 `127.0.0.1` 上同时打开多个预览时会共享
+  登录态，请避免并行打开同一媒体应用的多个预览。
 
 ??? example "完整可运行示例：SandboxWebUiOpen.java（自动同步）"
     ```java

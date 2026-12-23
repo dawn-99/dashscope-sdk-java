@@ -3,6 +3,7 @@ package com.alibaba.dashscope.applications.agentstudio.sandbox.template;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.agent.ModelConfig;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.internal.Java8;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.internal.PlatformHttp;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Duration;
@@ -232,8 +233,10 @@ public final class TemplateCreateRequest {
   }
 
   static String validatedHarnessType(String value) {
-    if (!Arrays.asList("dsh", "openclaw", "codex", "hermes").contains(value)) {
-      throw new IllegalArgumentException("harnessType must be dsh, openclaw, codex or hermes");
+    if (!Arrays.asList("dsh", "openclaw", "codex", "hermes", "arcreel", "toonflow", "comfyui")
+        .contains(value)) {
+      throw new IllegalArgumentException(
+          "harnessType must be dsh, openclaw, codex, hermes, arcreel, toonflow or comfyui");
     }
     return value;
   }
@@ -251,6 +254,37 @@ public final class TemplateCreateRequest {
       value.add(mount.json());
     }
     return value;
+  }
+
+  /** Console fields for a template model; media images may send a model name or key without a URL. */
+  static ObjectNode modelJson(ModelConfig value) {
+    ObjectNode supplied = Objects.requireNonNull(value, "modelConfig").json();
+    if (supplied.isEmpty()) {
+      return null;
+    }
+    ObjectNode model = PlatformHttp.JSON.createObjectNode();
+    if (supplied.has("model_id")) {
+      model.set("modelName", supplied.get("model_id"));
+    } else if (supplied.has("base_url")) {
+      model.put("modelName", "qwen3.7-plus");
+    }
+    if (supplied.has("base_url")) {
+      model.set("baseUrl", supplied.get("base_url"));
+    }
+    if (supplied.has("api_key")) {
+      model.set("apiKey", supplied.get("api_key"));
+    }
+    return model;
+  }
+
+  static boolean isMediaHarnessType(String harnessType) {
+    for (OfficialImage image : new OfficialImage[] {OfficialImage.ARCREEL, OfficialImage.TOONFLOW,
+        OfficialImage.COMFYUI}) {
+      if (image.harnessType().equals(harnessType)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static final class Builder {
@@ -325,24 +359,12 @@ public final class TemplateCreateRequest {
      * references by the platform.
      */
     public Builder modelConfig(ModelConfig value) {
-      ObjectNode supplied = value.json();
-      if (supplied.isEmpty()) {
+      ObjectNode model = modelJson(value);
+      if (model == null) {
         fields.remove("modelConfig");
-        return this;
+      } else {
+        fields.set("modelConfig", model);
       }
-      ObjectNode model = PlatformHttp.JSON.createObjectNode();
-      if (supplied.has("model_id")) {
-        model.set("modelName", supplied.get("model_id"));
-      } else if (supplied.has("base_url")) {
-        model.put("modelName", "qwen3.7-plus");
-      }
-      if (supplied.has("base_url")) {
-        model.set("baseUrl", supplied.get("base_url"));
-      }
-      if (supplied.has("api_key")) {
-        model.set("apiKey", supplied.get("api_key"));
-      }
-      fields.set("modelConfig", model);
       return this;
     }
 
@@ -380,6 +402,31 @@ public final class TemplateCreateRequest {
       PlatformHttp.required(fields.path("name").asText(null), "name");
       if (!fields.has("cpuCount") || !fields.has("memoryMB")) {
         throw new IllegalArgumentException("cpuCount and memoryMB are required");
+      }
+      if (image != null && fields.has("harnessType")) {
+        if (!image.supportsWebUi()) {
+          throw new IllegalArgumentException("harnessType requires a Harness image");
+        }
+        if (!image.harnessType().equals(fields.path("harnessType").asText())) {
+          throw new IllegalArgumentException("harnessType must match the selected image");
+        }
+      }
+      boolean media =
+          image != null ? image.isMedia() : isMediaHarnessType(fields.path("harnessType").asText(null));
+      JsonNode model = fields.path("modelConfig");
+      if (media) {
+        // MANAGED media templates let the platform own the instance lifetime and the
+        // model gateway.
+        if (fields.has("autoPauseTime") || fields.has("maxRunningTimeout")) {
+          throw new IllegalArgumentException(
+              "media templates omit autoPauseTime and maxRunningTimeout");
+        }
+        if (model.has("baseUrl")) {
+          throw new IllegalArgumentException(
+              "media templates use the platform model gateway; omit baseUrl");
+        }
+      } else if (model.isObject() && !model.has("baseUrl")) {
+        throw new IllegalArgumentException("baseUrl is required when configuring a model");
       }
       return new TemplateCreateRequest(this);
     }

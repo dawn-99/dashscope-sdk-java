@@ -171,13 +171,18 @@ public final class SandboxesClient {
   }
 
   public SandboxHandle create(SandboxCreateRequest request) {
+    return create(request, http.requestTimeout);
+  }
+
+  /**
+   * Creation with an explicit request budget that may exceed the client's default request
+   * timeout. Media instances are initialized during the call, so pass a budget that covers the
+   * platform's startup timeout.
+   */
+  public SandboxHandle create(SandboxCreateRequest request, Duration timeout) {
     return handle(
-        http.write(
-            "POST",
-            PlatformHttp.SANDBOX_PREFIX,
-            "/sandboxes",
-            request.json(),
-            http.requestTimeout));
+        http.writeLong(
+            "POST", PlatformHttp.SANDBOX_PREFIX, "/sandboxes", request.json(), timeout));
   }
 
   public List<SandboxInfo> list() {

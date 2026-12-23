@@ -4,8 +4,10 @@ package com.alibaba.dashscope;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.alibaba.dashscope.applications.agentstudio.sandbox.BailianSandboxClient;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.SandboxApiException;
@@ -51,6 +53,9 @@ class SandboxMockTest {
   private static final String INSTANCE =
       "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-1\","
           + "\"envdUrl\":\"https://envd.example\",\"envdAccessToken\":\"private-envd\"}";
+  private static final String MEDIA_INSTANCE =
+      "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-9\",\"state\":\"running\","
+          + "\"domain\":\"example.com\",\"trafficAccessToken\":\"traffic-1\"}";
   private MockWebServer server;
   private BailianSandboxClient client;
   @TempDir Path temporary;
@@ -263,6 +268,377 @@ class SandboxMockTest {
     assertFalse(reused.autoPairOpenClaw());
     assertEquals("sbx-1", reused.sandboxId());
     assertEquals("tpl-1", reused.readyTemplateId());
+    assertNull(reused.cpuCount());
+    SandboxWebUi.Options sized =
+        new SandboxWebUi.Options(null, null, null, 4, 8192, null, null, null, null);
+    assertEquals(Integer.valueOf(4), sized.cpuCount());
+    assertEquals(Integer.valueOf(8192), sized.memoryMB());
+    assertTrue(sized.autoPairOpenClaw());
+  }
+
+  @Test
+  void officialImagesSeparateAgentAndMediaCapabilities() {
+    for (OfficialImage image :
+        new OfficialImage[] {OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI}) {
+      assertFalse(image.supportsAgent());
+      assertThrows(IllegalArgumentException.class, () -> LaunchRequest.image(image));
+      assertTrue(image.isMedia());
+      assertTrue(image.supportsWebUi());
+      assertEquals(image.imageName(), image.harnessType());
+      assertTrue(image.webUiPort() > 0);
+      assertFalse(image.healthPath().isEmpty());
+    }
+    assertEquals(1241, OfficialImage.ARCREEL.webUiPort());
+    assertEquals("/health", OfficialImage.ARCREEL.healthPath());
+    assertEquals(3000, OfficialImage.TOONFLOW.webUiPort());
+    assertEquals("/", OfficialImage.TOONFLOW.healthPath());
+    assertEquals(8188, OfficialImage.COMFYUI.webUiPort());
+    assertEquals("/system_stats", OfficialImage.COMFYUI.healthPath());
+    assertEquals("dsh", OfficialImage.DEEPSEEK_HARNESS.harnessType());
+    assertFalse(OfficialImage.DEEPSEEK_HARNESS.isMedia());
+    assertTrue(OfficialImage.DEEPSEEK_HARNESS.supportsWebUi());
+    assertNotNull(LaunchRequest.image(OfficialImage.OPENCLAW).build());
+    for (OfficialImage image :
+        new OfficialImage[] {
+          OfficialImage.CODE_INTERPRETER, OfficialImage.BROWSER, OfficialImage.ALL_IN_ONE
+        }) {
+      assertFalse(image.supportsWebUi());
+      assertFalse(image.isMedia());
+      assertNull(image.harnessType());
+      assertEquals(0, image.webUiPort());
+    }
+  }
+
+  @Test
+  void mediaTemplateSkipsCatalogAndSubmitsHarnessType() throws Exception {
+    for (OfficialImage image :
+        new OfficialImage[] {OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI}) {
+      int before = server.getRequestCount();
+      json(
+          "{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\",\"imageType\":\"MANAGED\","
+              + "\"harnessType\":\""
+              + image.harnessType()
+              + "\",\"modelConfig\":{\"modelName\":\"qwen-max\",\"apiKeyConfigured\":true}}");
+      TemplateInfo template =
+          client
+              .templates()
+              .create(
+                  TemplateCreateRequest.builder()
+                      .image(image)
+                      .name("media-test")
+                      .cpuCount(4)
+                      .memoryMB(8192)
+                      .modelConfig(
+                          ModelConfig.builder().modelId("qwen-max").apiKey("model-key").build())
+                      .build());
+      // No GET /images/{name}: the platform selects the media image by harnessType.
+      assertEquals(before + 1, server.getRequestCount());
+      JsonNode body = body(take("POST", SANDBOX + "/v3/templates"));
+      assertEquals("MANAGED", body.path("imageType").asText());
+      assertEquals(image.harnessType(), body.path("harnessType").asText());
+      assertEquals(4, body.path("cpuCount").asInt());
+      assertEquals(8192, body.path("memoryMB").asInt());
+      assertFalse(body.has("fromImage"));
+      assertFalse(body.has("imageName"));
+      assertFalse(body.has("autoPauseTime"));
+      assertFalse(body.has("maxRunningTimeout"));
+      assertFalse(body.has("agentInfraConfig"));
+      assertEquals("qwen-max", body.at("/modelConfig/modelName").asText());
+      assertEquals("model-key", body.at("/modelConfig/apiKey").asText());
+      assertFalse(body.path("modelConfig").has("baseUrl"));
+      assertEquals("tpl-9", template.id());
+      assertEquals("MANAGED", template.imageType());
+      assertEquals(image.harnessType(), template.harnessType());
+      assertEquals("qwen-max", template.modelConfig().modelName());
+      assertNull(template.modelConfig().baseUrl());
+      assertEquals(Boolean.TRUE, template.modelConfig().apiKeyConfigured());
+    }
+  }
+
+  @Test
+  void mediaTemplateRulesRejectLifecycleModelUrlAndMismatchedHarness() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.COMFYUI)
+                .name("media-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .autoPauseTime(Duration.ofMinutes(10))
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.COMFYUI)
+                .name("media-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .maxRunningTimeout(Duration.ofHours(1))
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.COMFYUI)
+                .name("media-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .modelConfig(ModelConfig.builder().baseUrl("https://model.example/v1").build())
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.COMFYUI)
+                .name("media-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .harnessType("toonflow")
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.BROWSER)
+                .name("media-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .harnessType("comfyui")
+                .build());
+    // Harness templates still need a model URL next to a model name or key.
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateCreateRequest.builder()
+                .image(OfficialImage.DEEPSEEK_HARNESS)
+                .name("harness-rules")
+                .cpuCount(2)
+                .memoryMB(4096)
+                .modelConfig(ModelConfig.builder().modelId("qwen").build())
+                .build());
+    TemplateUpdateRequest.builder()
+        .harnessType("arcreel")
+        .modelConfig(ModelConfig.builder().modelId("qwen").apiKey("k").build())
+        .build();
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateUpdateRequest.builder()
+                .harnessType("arcreel")
+                .autoPauseTime(Duration.ofMinutes(10))
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateUpdateRequest.builder()
+                .harnessType("arcreel")
+                .modelConfig(ModelConfig.builder().baseUrl("https://model.example/v1").build())
+                .build());
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            TemplateUpdateRequest.builder()
+                .harnessType("dsh")
+                .modelConfig(ModelConfig.builder().modelId("qwen").build())
+                .build());
+    // Without harnessType the server keeps the template's current type and validates itself.
+    TemplateUpdateRequest.builder().modelConfig(ModelConfig.builder().modelId("qwen").build()).build();
+    assertEquals(0, server.getRequestCount());
+  }
+
+  @Test
+  void webUiOptionRulesAreRejectedBeforeAnyRequest() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.BROWSER,
+            new SandboxWebUi.Options(null, null, null, null, null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options(null, null, null, 0, 1024, null, null, null, null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options(null, null, null, 2, null, null, null, null, null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options("sbx-1", null, null, 2, 1024, null, null, null, null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options(null, "tpl-1", null, 2, 1024, null, null, null, null)));
+    // Media images use the platform model gateway.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options(null, null, null, 2, 1024, "https://model.example/v1", null,
+                null, null)));
+    // Enum-only entry of a media image needs a spec; a ready template does not.
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.ARCREEL,
+            new SandboxWebUi.Options(null, null, null, null, null, null, null, null, null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> client.sandboxes().openWebUi(OfficialImage.DEEPSEEK_HARNESS,
+            new SandboxWebUi.Options(null, null, null, null, null, null, "qwen", null, null)));
+    assertEquals(0, server.getRequestCount());
+  }
+
+  @Test
+  void mediaWebUiCreatesTemplateAndInstanceWithoutInstanceTimeout() throws Exception {
+    assumeTrue(nodeAvailable());
+    json("{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\"}");
+    json("{\"templateID\":\"tpl-9\",\"buildID\":\"build-9\",\"status\":\"ready\"}");
+    json(MEDIA_INSTANCE);
+    json(MEDIA_INSTANCE);
+    server.enqueue(new MockResponse().setResponseCode(204));
+    server.enqueue(new MockResponse().setResponseCode(204));
+    // The real upstream is unreachable here, so the local proxy reports failure after the
+    // platform calls; the request sequence proves the media flow.
+    SandboxApiException error =
+        assertThrows(
+            SandboxApiException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.ARCREEL,
+                        new SandboxWebUi.Options(
+                            null, null, null, 4, 8192, null, "qwen-max", "model-key", null)));
+    assertEquals("WEB_UI_UNAVAILABLE", error.code());
+    JsonNode template = body(take("POST", SANDBOX + "/v3/templates"));
+    assertEquals("MANAGED", template.path("imageType").asText());
+    assertEquals("arcreel", template.path("harnessType").asText());
+    assertEquals(4, template.path("cpuCount").asInt());
+    assertEquals(8192, template.path("memoryMB").asInt());
+    assertEquals("qwen-max", template.at("/modelConfig/modelName").asText());
+    assertFalse(template.path("modelConfig").has("baseUrl"));
+    assertFalse(template.has("timeout"));
+    take("GET", SANDBOX + "/templates/tpl-9/builds/build-9/status");
+    JsonNode create = body(take("POST", SANDBOX + "/sandboxes"));
+    assertEquals("tpl-9", create.path("templateID").asText());
+    assertTrue(create.path("secure").asBoolean());
+    // The platform owns the lifetime of media instances.
+    assertFalse(create.has("timeout"));
+    assertEquals("arcreel-native-web-preview", create.at("/metadata/purpose").asText());
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+    take("DELETE", SANDBOX + "/sandboxes/sbx-1");
+    take("DELETE", SANDBOX + "/templates/tpl-9");
+    assertEquals(6, server.getRequestCount());
+  }
+
+  @Test
+  void mediaWebUiReadyTemplateCreatesInstanceWithoutSpec() throws Exception {
+    assumeTrue(nodeAvailable());
+    json(MEDIA_INSTANCE);
+    json(MEDIA_INSTANCE);
+    server.enqueue(new MockResponse().setResponseCode(204));
+    SandboxApiException error =
+        assertThrows(
+            SandboxApiException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.TOONFLOW,
+                        new SandboxWebUi.Options(null, "tpl-9", null, null, null, null, null)));
+    assertEquals("WEB_UI_UNAVAILABLE", error.code());
+    JsonNode create = body(take("POST", SANDBOX + "/sandboxes"));
+    assertEquals("tpl-9", create.path("templateID").asText());
+    assertFalse(create.has("timeout"));
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+    take("DELETE", SANDBOX + "/sandboxes/sbx-1");
+    // The borrowed template is preserved.
+    assertEquals(3, server.getRequestCount());
+  }
+
+  @Test
+  void mediaWebUiRejectsPausedOrTokenlessSandboxBeforeStartingProxy() throws Exception {
+    assumeTrue(nodeAvailable());
+    json(
+        "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-1\",\"state\":\"paused\","
+            + "\"domain\":\"example.com\",\"trafficAccessToken\":\"traffic-1\"}");
+    IllegalArgumentException paused =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.COMFYUI,
+                        new SandboxWebUi.Options("sbx-1", null, null, null, null, null)));
+    assertTrue(paused.getMessage().contains("not running"));
+    json(
+        "{\"sandboxID\":\"sbx-1\",\"templateID\":\"tpl-1\",\"state\":\"running\","
+            + "\"domain\":\"example.com\"}");
+    SandboxApiException tokenless =
+        assertThrows(
+            SandboxApiException.class,
+            () ->
+                client
+                    .sandboxes()
+                    .openWebUi(
+                        OfficialImage.COMFYUI,
+                        new SandboxWebUi.Options("sbx-1", null, null, null, null, null)));
+    assertEquals("WEB_UI_UNAVAILABLE", tokenless.code());
+    assertEquals("Protected Sandbox returned no traffic access token", tokenless.getMessage());
+    assertEquals(2, server.getRequestCount());
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+    take("POST", SANDBOX + "/sandboxes/sbx-1/connect");
+  }
+
+  @Test
+  void mediaInstanceCreationBudgetMayExceedTheDefaultRequestTimeout() throws Exception {
+    try (BailianSandboxClient shortClient =
+        BailianSandboxClient.builder()
+            // The canceled first attempt leaves localhost's loopback route marked as failed;
+            // the literal address keeps the second attempt on a single route.
+            .baseUrl("http://127.0.0.1:" + server.getPort() + "/")
+            .apiKey("platform-key")
+            .requestTimeout(Duration.ofSeconds(1))
+            .build()) {
+      SandboxCreateRequest request = SandboxCreateRequest.builder().templateId("tpl-9").build();
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setHeadersDelay(2, TimeUnit.SECONDS)
+              .setBody(MEDIA_INSTANCE));
+      SandboxApiException capped =
+          assertThrows(SandboxApiException.class, () -> shortClient.sandboxes().create(request));
+      assertEquals("WRITE_OUTCOME_UNKNOWN", capped.code());
+      server.enqueue(
+          new MockResponse()
+              .setHeader("Content-Type", "application/json")
+              .setHeadersDelay(2, TimeUnit.SECONDS)
+              .setBody(MEDIA_INSTANCE));
+      SandboxHandle sandbox = shortClient.sandboxes().create(request, Duration.ofSeconds(10));
+      assertEquals("sbx-1", sandbox.id());
+      assertEquals("running", sandbox.state());
+      assertEquals("traffic-1", sandbox.connection().trafficAccessToken());
+      assertFalse(sandbox.toString().contains("traffic-1"));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> shortClient.sandboxes().create(request, Duration.ZERO));
+    }
+    assertEquals(2, server.getRequestCount());
+  }
+
+  private static boolean nodeAvailable() {
+    Process node = null;
+    try {
+      node = new ProcessBuilder("node", "--use-system-ca", "--version").start();
+      return node.waitFor(5, TimeUnit.SECONDS) && node.exitValue() == 0;
+    } catch (IOException | InterruptedException unavailable) {
+      return false;
+    } finally {
+      if (node != null && node.isAlive()) {
+        node.destroyForcibly();
+      }
+    }
   }
 
   private void json(String body) {

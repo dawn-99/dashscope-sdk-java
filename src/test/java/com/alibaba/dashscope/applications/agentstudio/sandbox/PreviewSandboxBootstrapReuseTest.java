@@ -2,7 +2,10 @@
 package com.alibaba.dashscope.applications.agentstudio.sandbox;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.alibaba.dashscope.applications.agentstudio.sandbox.template.OfficialImage;
 import java.io.IOException;
@@ -10,6 +13,7 @@ import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.Collections;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.RecordedRequest;
@@ -100,5 +104,53 @@ class PreviewSandboxBootstrapReuseTest {
     assertThrows(IOException.class, () -> bootstrap.putFile("/tmp/probe", new byte[] {1}));
     // Only the prepare request reached the wire; the closed bootstrap sent nothing.
     assertEquals(1, server.getRequestCount());
+  }
+
+  @Test
+  void mediaRouteSkipsEnvdAndUsesThePortHostAndTrafficToken() throws Exception {
+    for (OfficialImage image :
+        new OfficialImage[] {OfficialImage.ARCREEL, OfficialImage.TOONFLOW, OfficialImage.COMFYUI}) {
+      SandboxConnection connection =
+          new SandboxConnection("example.com", null, null, "traffic-1", null);
+      PreviewSandboxBootstrap.Route route =
+          PreviewSandboxBootstrap.prepare("sbx-1", connection, image, true, "", "", "", "");
+      // The platform already started the application: nothing reaches envd.
+      assertEquals(0, server.getRequestCount());
+      assertEquals(
+          "https://" + image.webUiPort() + "-sbx-1.example.com/", route.upstream().toString());
+      assertEquals("", route.loginToken());
+      assertEquals(
+          Collections.singletonMap("e2b-traffic-access-token", "traffic-1"), route.headers());
+      assertTrue(route.media());
+      assertEquals(image.healthPath(), route.healthPath());
+      assertFalse(route.openClaw());
+      assertNull(route.bootstrap());
+      assertFalse(route.toString().contains("traffic-1"));
+    }
+    assertThrows(
+        IOException.class,
+        () ->
+            PreviewSandboxBootstrap.prepare(
+                "sbx-1",
+                new SandboxConnection(null, null, "envd", "traffic-1", null),
+                OfficialImage.COMFYUI,
+                true,
+                "",
+                "",
+                "",
+                ""));
+    assertThrows(
+        IOException.class,
+        () ->
+            PreviewSandboxBootstrap.prepare(
+                "sbx-1",
+                new SandboxConnection("example.com", null, "envd", null, null),
+                OfficialImage.COMFYUI,
+                true,
+                "",
+                "",
+                "",
+                ""));
+    assertEquals(0, server.getRequestCount());
   }
 }

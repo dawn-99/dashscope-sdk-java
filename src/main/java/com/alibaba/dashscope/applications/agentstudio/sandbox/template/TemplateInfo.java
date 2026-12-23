@@ -70,6 +70,108 @@ public final class TemplateInfo {
     return data.path("imageType").asText(null);
   }
 
+  /** Harness type derived from the template image; null for BASE images. */
+  public String harnessType() {
+    return data.path("harnessType").asText(null);
+  }
+
+  /** Public model settings; apiKeyConfigured reports credential presence without exposing it. */
+  public ModelConfigInfo modelConfig() {
+    JsonNode value = data.path("modelConfig");
+    if (!value.isObject()) {
+      return null;
+    }
+    return new ModelConfigInfo(
+        value.path("modelName").asText(null),
+        value.path("baseUrl").asText(null),
+        value.path("apiKeyConfigured").isBoolean() ? value.path("apiKeyConfigured").booleanValue() : null,
+        integer(value, "maxTokens"),
+        value.path("reasoningEffort").asText(null));
+  }
+
+  /** Read-only view of a template's public model selection. */
+  public static final class ModelConfigInfo {
+    private final String modelName;
+    private final String baseUrl;
+    private final Boolean apiKeyConfigured;
+    private final Integer maxTokens;
+    private final String reasoningEffort;
+
+    ModelConfigInfo(
+        String modelName,
+        String baseUrl,
+        Boolean apiKeyConfigured,
+        Integer maxTokens,
+        String reasoningEffort) {
+      this.modelName = modelName;
+      this.baseUrl = baseUrl;
+      this.apiKeyConfigured = apiKeyConfigured;
+      this.maxTokens = maxTokens;
+      this.reasoningEffort = reasoningEffort;
+    }
+
+    public String modelName() {
+      return modelName;
+    }
+
+    /** Model API base URL; null for media templates that use the platform gateway. */
+    public String baseUrl() {
+      return baseUrl;
+    }
+
+    public Boolean apiKeyConfigured() {
+      return apiKeyConfigured;
+    }
+
+    public Integer maxTokens() {
+      return maxTokens;
+    }
+
+    public String reasoningEffort() {
+      return reasoningEffort;
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      if (this == other) {
+        return true;
+      }
+      if (!(other instanceof ModelConfigInfo)) {
+        return false;
+      }
+      ModelConfigInfo that = (ModelConfigInfo) other;
+      return Objects.equals(modelName, that.modelName)
+          && Objects.equals(baseUrl, that.baseUrl)
+          && Objects.equals(apiKeyConfigured, that.apiKeyConfigured)
+          && Objects.equals(maxTokens, that.maxTokens)
+          && Objects.equals(reasoningEffort, that.reasoningEffort);
+    }
+
+    @Override
+    public int hashCode() {
+      int hash = Objects.hashCode(modelName);
+      hash = 31 * hash + Objects.hashCode(baseUrl);
+      hash = 31 * hash + Objects.hashCode(apiKeyConfigured);
+      hash = 31 * hash + Objects.hashCode(maxTokens);
+      return 31 * hash + Objects.hashCode(reasoningEffort);
+    }
+
+    @Override
+    public String toString() {
+      return "ModelConfigInfo[modelName="
+          + modelName
+          + ", baseUrl="
+          + baseUrl
+          + ", apiKeyConfigured="
+          + apiKeyConfigured
+          + ", maxTokens="
+          + maxTokens
+          + ", reasoningEffort="
+          + reasoningEffort
+          + "]";
+    }
+  }
+
   /**
    * GET returns the build list of the current version; separate from the specific-build query in
    * buildStatus().

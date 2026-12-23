@@ -88,6 +88,22 @@ final class PreviewSandboxBootstrap {
     private final Map<String, String> headers;
     private final boolean openClaw;
     private final PreviewSandboxBootstrap bootstrap;
+    private final String healthPath;
+
+    Route(
+        URI upstream,
+        String loginToken,
+        Map<String, String> headers,
+        boolean openClaw,
+        PreviewSandboxBootstrap bootstrap,
+        String healthPath) {
+      this.upstream = upstream;
+      this.loginToken = loginToken;
+      this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
+      this.openClaw = openClaw;
+      this.bootstrap = bootstrap;
+      this.healthPath = healthPath;
+    }
 
     Route(
         URI upstream,
@@ -95,11 +111,7 @@ final class PreviewSandboxBootstrap {
         Map<String, String> headers,
         boolean openClaw,
         PreviewSandboxBootstrap bootstrap) {
-      this.upstream = upstream;
-      this.loginToken = loginToken;
-      this.headers = Collections.unmodifiableMap(new LinkedHashMap<>(headers));
-      this.openClaw = openClaw;
-      this.bootstrap = bootstrap;
+      this(upstream, loginToken, headers, openClaw, bootstrap, "");
     }
 
     URI upstream() {
@@ -116,6 +128,15 @@ final class PreviewSandboxBootstrap {
 
     boolean openClaw() {
       return openClaw;
+    }
+
+    /** Media routes forward a platform-started application and carry no bootstrap. */
+    boolean media() {
+      return !healthPath.isEmpty();
+    }
+
+    String healthPath() {
+      return healthPath;
     }
 
     PreviewSandboxBootstrap bootstrap() {
@@ -138,6 +159,9 @@ final class PreviewSandboxBootstrap {
       String modelKey,
       String modelApi)
       throws IOException, InterruptedException {
+    if (image.isMedia()) {
+      return mediaRoute(sandboxId, connection, image);
+    }
     String domain = connection.domain();
     String accessToken = connection.envdAccessToken();
     if (domain == null
@@ -176,6 +200,30 @@ final class PreviewSandboxBootstrap {
       headers.put("e2b-sandbox-port", Integer.toString(port));
     }
     return new Route(upstream, token, headers, openClaw, bootstrap);
+  }
+
+  /**
+   * Media applications are started by the platform and listen on their own fixed port; the local
+   * proxy only needs the port host and the traffic token. Nothing is sent through envd.
+   */
+  private static Route mediaRoute(
+      String sandboxId, SandboxConnection connection, OfficialImage image) throws IOException {
+    String domain = connection.domain();
+    if (domain == null || Java8.isBlank(domain)) {
+      throw new IOException("Incomplete Sandbox connection information");
+    }
+    String trafficToken = connection.trafficAccessToken();
+    if (trafficToken == null || Java8.isBlank(trafficToken)) {
+      throw new IOException("Protected Sandbox returned no traffic access token");
+    }
+    String host = image.webUiPort() + "-" + sandboxId + "." + domain;
+    URI upstream = endpoint("https://" + host);
+    if (!host.equals(upstream.getHost())) {
+      throw new IOException("Invalid Sandbox Web endpoint");
+    }
+    Map<String, String> headers = new LinkedHashMap<>();
+    headers.put("e2b-traffic-access-token", trafficToken);
+    return new Route(upstream, "", headers, false, null, image.healthPath());
   }
 
   private String startDsh(

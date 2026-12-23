@@ -1,5 +1,6 @@
 package com.alibaba.dashscope.applications.agentstudio.sandbox.template;
 
+import com.alibaba.dashscope.applications.agentstudio.sandbox.agent.ModelConfig;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.internal.Java8;
 import com.alibaba.dashscope.applications.agentstudio.sandbox.internal.PlatformHttp;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -91,6 +92,20 @@ public final class TemplateUpdateRequest {
       return this;
     }
 
+    /**
+     * Media templates accept a model name or key without a URL; the platform owns their model
+     * gateway.
+     */
+    public Builder modelConfig(ModelConfig value) {
+      ObjectNode model = TemplateCreateRequest.modelJson(value);
+      if (model == null) {
+        fields.remove("modelConfig");
+      } else {
+        fields.set("modelConfig", model);
+      }
+      return this;
+    }
+
     public Builder autoPauseTime(Duration value) {
       fields.put("autoPauseTime", TemplateCreateRequest.lifecycleSeconds(value, "autoPauseTime"));
       return this;
@@ -110,6 +125,25 @@ public final class TemplateUpdateRequest {
     public TemplateUpdateRequest build() {
       if (fields.has("cpuCount") != fields.has("memoryMB")) {
         throw new IllegalArgumentException("cpuCount and memoryMB must be provided together");
+      }
+      // Without harnessType the server keeps the template's current type and
+      // validates the model itself.
+      String harnessType = fields.path("harnessType").asText(null);
+      if (harnessType != null) {
+        boolean media = TemplateCreateRequest.isMediaHarnessType(harnessType);
+        if (media && (fields.has("autoPauseTime") || fields.has("maxRunningTimeout"))) {
+          throw new IllegalArgumentException(
+              "media templates omit autoPauseTime and maxRunningTimeout");
+        }
+        boolean hasModel = fields.has("modelConfig");
+        boolean hasUrl = fields.path("modelConfig").has("baseUrl");
+        if (hasModel && media && hasUrl) {
+          throw new IllegalArgumentException(
+              "media templates use the platform model gateway; omit baseUrl");
+        }
+        if (hasModel && !media && !hasUrl) {
+          throw new IllegalArgumentException("baseUrl is required when configuring a model");
+        }
       }
       return new TemplateUpdateRequest(this);
     }

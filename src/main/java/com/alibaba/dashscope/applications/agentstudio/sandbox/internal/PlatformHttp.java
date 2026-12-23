@@ -110,15 +110,27 @@ public final class PlatformHttp implements AutoCloseable {
   }
 
   public HttpTransport.Request request(String prefix, String path, Duration timeout) {
+    return authorized(
+        prefix, path, timeout.compareTo(requestTimeout) < 0 ? timeout : requestTimeout);
+  }
+
+  /**
+   * The budget is used as given instead of being capped by the client's request timeout. Only
+   * operations whose server-side work is known to outlast a regular request, such as media
+   * instance creation, should use it.
+   */
+  public HttpTransport.Request longRequest(String prefix, String path, Duration timeout) {
+    return authorized(prefix, path, positive(timeout, "timeout"));
+  }
+
+  private HttpTransport.Request authorized(String prefix, String path, Duration timeout) {
     if (apiKey == null
         || apiKey.isEmpty()
         || apiKey.length() > 8192
         || apiKey.chars().anyMatch(ch -> ch <= 32 || ch >= 127 || ch == ',')) {
       throw new IllegalArgumentException("Invalid API key");
     }
-    return new HttpTransport.Request(
-            URI.create(base + prefix + path),
-            timeout.compareTo(requestTimeout) < 0 ? timeout : requestTimeout)
+    return new HttpTransport.Request(URI.create(base + prefix + path), timeout)
         .header("Authorization", "Bearer " + apiKey);
   }
 
@@ -128,7 +140,16 @@ public final class PlatformHttp implements AutoCloseable {
 
   public JsonNode write(
       String method, String prefix, String path, JsonNode body, Duration timeout) {
-    HttpTransport.Request request = request(prefix, path, timeout);
+    return write(request(prefix, path, timeout), method, body);
+  }
+
+  /** See longRequest(); the timeout is not capped by the client's request timeout. */
+  public JsonNode writeLong(
+      String method, String prefix, String path, JsonNode body, Duration timeout) {
+    return write(longRequest(prefix, path, timeout), method, body);
+  }
+
+  private JsonNode write(HttpTransport.Request request, String method, JsonNode body) {
     if (body == null) {
       return exchange(request.method(method, null));
     }

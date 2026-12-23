@@ -38,12 +38,16 @@ public final class SandboxWebUi implements AutoCloseable {
 
   /**
    * sandboxId selects an existing instance; readyTemplateId selects or verifies a template. Model
-   * fields apply to new instances. OpenClaw auto-pairs by default.
+   * fields apply to new instances. OpenClaw auto-pairs by default. cpuCount and memoryMB size the
+   * temporary template of a media image (ArcReel, Toonflow, ComfyUI) when no readyTemplateId is
+   * given; the SDK does not assume a default spec because supported sizes differ per environment.
    */
   public static final class Options {
     private final String sandboxId;
     private final String readyTemplateId;
     private final String imageUrl;
+    private final Integer cpuCount;
+    private final Integer memoryMB;
     private final String modelBaseUrl;
     private final String modelId;
     private final String modelApiKey;
@@ -54,6 +58,8 @@ public final class SandboxWebUi implements AutoCloseable {
         String sandboxId,
         String readyTemplateId,
         String imageUrl,
+        Integer cpuCount,
+        Integer memoryMB,
         String modelBaseUrl,
         String modelId,
         String modelApiKey,
@@ -62,6 +68,8 @@ public final class SandboxWebUi implements AutoCloseable {
       this.sandboxId = sandboxId;
       this.readyTemplateId = readyTemplateId;
       this.imageUrl = imageUrl;
+      this.cpuCount = cpuCount;
+      this.memoryMB = memoryMB;
       this.modelBaseUrl = modelBaseUrl;
       this.modelId = modelId;
       this.modelApiKey = modelApiKey;
@@ -73,6 +81,8 @@ public final class SandboxWebUi implements AutoCloseable {
         String sandboxId,
         String readyTemplateId,
         String imageUrl,
+        Integer cpuCount,
+        Integer memoryMB,
         String modelBaseUrl,
         String modelId,
         String modelApiKey,
@@ -81,11 +91,46 @@ public final class SandboxWebUi implements AutoCloseable {
           sandboxId,
           readyTemplateId,
           imageUrl,
+          cpuCount,
+          memoryMB,
           modelBaseUrl,
           modelId,
           modelApiKey,
           openClawModelApi,
           true);
+    }
+
+    public Options(
+        String sandboxId,
+        String readyTemplateId,
+        String imageUrl,
+        String modelBaseUrl,
+        String modelId,
+        String modelApiKey,
+        String openClawModelApi,
+        boolean autoPairOpenClaw) {
+      this(
+          sandboxId,
+          readyTemplateId,
+          imageUrl,
+          null,
+          null,
+          modelBaseUrl,
+          modelId,
+          modelApiKey,
+          openClawModelApi,
+          autoPairOpenClaw);
+    }
+
+    public Options(
+        String sandboxId,
+        String readyTemplateId,
+        String imageUrl,
+        String modelBaseUrl,
+        String modelId,
+        String modelApiKey,
+        String openClawModelApi) {
+      this(sandboxId, readyTemplateId, imageUrl, modelBaseUrl, modelId, modelApiKey, openClawModelApi, true);
     }
 
     public Options(
@@ -117,6 +162,16 @@ public final class SandboxWebUi implements AutoCloseable {
 
     public String imageUrl() {
       return imageUrl;
+    }
+
+    /** vCPU count of the temporary media template; null when a readyTemplateId is used. */
+    public Integer cpuCount() {
+      return cpuCount;
+    }
+
+    /** Memory in MB of the temporary media template; null when a readyTemplateId is used. */
+    public Integer memoryMB() {
+      return memoryMB;
     }
 
     public String modelBaseUrl() {
@@ -151,6 +206,8 @@ public final class SandboxWebUi implements AutoCloseable {
       return Objects.equals(sandboxId, that.sandboxId)
           && Objects.equals(readyTemplateId, that.readyTemplateId)
           && Objects.equals(imageUrl, that.imageUrl)
+          && Objects.equals(cpuCount, that.cpuCount)
+          && Objects.equals(memoryMB, that.memoryMB)
           && Objects.equals(modelBaseUrl, that.modelBaseUrl)
           && Objects.equals(modelId, that.modelId)
           && Objects.equals(modelApiKey, that.modelApiKey)
@@ -163,6 +220,8 @@ public final class SandboxWebUi implements AutoCloseable {
       int hash = Objects.hashCode(sandboxId);
       hash = 31 * hash + Objects.hashCode(readyTemplateId);
       hash = 31 * hash + Objects.hashCode(imageUrl);
+      hash = 31 * hash + Objects.hashCode(cpuCount);
+      hash = 31 * hash + Objects.hashCode(memoryMB);
       hash = 31 * hash + Objects.hashCode(modelBaseUrl);
       hash = 31 * hash + Objects.hashCode(modelId);
       hash = 31 * hash + Objects.hashCode(modelApiKey);
@@ -178,6 +237,10 @@ public final class SandboxWebUi implements AutoCloseable {
           + readyTemplateId
           + ", imageUrl="
           + imageUrl
+          + ", cpuCount="
+          + cpuCount
+          + ", memoryMB="
+          + memoryMB
           + ", modelBaseUrl="
           + modelBaseUrl
           + ", modelId="
@@ -223,9 +286,10 @@ public final class SandboxWebUi implements AutoCloseable {
   static SandboxWebUi open(
       SandboxesClient sandboxes, PlatformHttp http, OfficialImage image, Options options) {
     Objects.requireNonNull(image, "image");
-    if (image != OfficialImage.DEEPSEEK_HARNESS && image != OfficialImage.OPENCLAW) {
+    if (!image.supportsWebUi()) {
       throw new IllegalArgumentException("This image does not support a native Web UI preview");
     }
+    boolean media = image.isMedia();
 
     Objects.requireNonNull(options, "options");
     String sandboxId = trimmed(options.sandboxId());
@@ -234,6 +298,21 @@ public final class SandboxWebUi implements AutoCloseable {
     boolean create = sandboxId.isEmpty();
     if (!imageUrl.isEmpty() && (!create || !templateId.isEmpty())) {
       throw new IllegalArgumentException("imageUrl can only be used when creating a template");
+    }
+    Integer cpu = options.cpuCount();
+    Integer memory = options.memoryMB();
+    if (cpu != null && cpu <= 0) {
+      throw new IllegalArgumentException("cpuCount must be positive");
+    }
+    if (memory != null && memory <= 0) {
+      throw new IllegalArgumentException("memoryMB must be positive");
+    }
+    if ((cpu == null) != (memory == null)) {
+      throw new IllegalArgumentException("cpuCount and memoryMB must be provided together");
+    }
+    if (cpu != null && (!create || !templateId.isEmpty())) {
+      throw new IllegalArgumentException(
+          "cpuCount and memoryMB can only be used when creating a template");
     }
     if (!create) {
       PlatformHttp.id(sandboxId);
@@ -260,12 +339,24 @@ public final class SandboxWebUi implements AutoCloseable {
       throw new IllegalArgumentException(
           "modelId must be a model identifier of at most 128 characters");
     }
-    if (modelUrl.isEmpty() && (!model.isEmpty() || !key.isEmpty() || !modelApi.isEmpty())) {
+    if (media) {
+      // The server fixes the media model gateway per environment.
+      if (!modelUrl.isEmpty()) {
+        throw new IllegalArgumentException(
+            "media images use the platform model gateway; omit modelBaseUrl");
+      }
+    } else if (modelUrl.isEmpty()
+        && (!model.isEmpty() || !key.isEmpty() || !modelApi.isEmpty())) {
       throw new IllegalArgumentException("modelBaseUrl is required when configuring a model");
     }
     if (!modelUrl.isEmpty()) {
       modelUrl = PlatformHttp.httpBaseUrl(modelUrl, "modelBaseUrl");
       model = model.isEmpty() ? "qwen3.7-plus" : model;
+    }
+    if (media && create && templateId.isEmpty() && cpu == null) {
+      throw new IllegalArgumentException(
+          "cpuCount and memoryMB are required to create a temporary media template; otherwise pass"
+              + " readyTemplateId");
     }
 
     checkNode();
@@ -273,28 +364,49 @@ public final class SandboxWebUi implements AutoCloseable {
     try {
       if (create) {
         if (templateId.isEmpty()) {
-          ModelConfig modelConfig =
-              modelUrl.isEmpty()
-                  ? null
-                  : ModelConfig.builder().baseUrl(modelUrl).modelId(model).apiKey(key).build();
           templateId =
-              createTemplate(resources, new AgentsClient(http), image, imageUrl, modelConfig);
+              createTemplate(
+                  resources,
+                  new AgentsClient(http),
+                  image,
+                  imageUrl,
+                  modelUrl,
+                  model,
+                  key,
+                  cpu,
+                  memory);
         }
-        resources.sandbox =
-            sandboxes.create(
-                SandboxCreateRequest.builder()
-                    .templateId(templateId)
-                    .secure(true)
-                    .timeout(Duration.ofHours(1))
-                    .metadata(
-                        Collections.singletonMap(
-                            "purpose", image.imageName() + "-native-web-preview"))
-                    .build());
+        SandboxCreateRequest.Builder request =
+            SandboxCreateRequest.builder()
+                .templateId(templateId)
+                .secure(true)
+                .metadata(
+                    Collections.singletonMap(
+                        "purpose", image.imageName() + "-native-web-preview"));
+        if (media) {
+          // Media instances are initialized during creation (up to the platform's startup
+          // timeout); widen this one call and leave the lifetime to the platform.
+          resources.sandbox = sandboxes.create(request.build(), mediaCreateTimeout(http));
+        } else {
+          resources.sandbox = sandboxes.create(request.timeout(Duration.ofHours(1)).build());
+        }
         sandboxId = resources.sandbox.id();
       }
       SandboxHandle connected = sandboxes.connect(sandboxId);
       if (!create && !templateId.isEmpty() && !templateId.equals(connected.templateId())) {
         throw new IllegalArgumentException("Sandbox does not belong to readyTemplateId");
+      }
+      if (media) {
+        // The platform never resumes a paused instance here; report instead of returning a link
+        // that cannot open.
+        if (!"running".equalsIgnoreCase(connected.state())) {
+          throw new IllegalArgumentException(
+              "Sandbox is not running; check its state before opening the Web UI");
+        }
+        String trafficToken = connected.connection().trafficAccessToken();
+        if (trafficToken == null || Java8.isBlank(trafficToken)) {
+          throw unavailable("Protected Sandbox returned no traffic access token");
+        }
       }
       PreviewSandboxBootstrap.Route route =
           PreviewSandboxBootstrap.prepare(
@@ -332,27 +444,42 @@ public final class SandboxWebUi implements AutoCloseable {
     }
   }
 
+  /** At least five minutes: the platform initializes a media instance inside the create call. */
+  private static Duration mediaCreateTimeout(PlatformHttp http) {
+    Duration minimum = Duration.ofSeconds(300);
+    return http.requestTimeout.compareTo(minimum) > 0 ? http.requestTimeout : minimum;
+  }
+
   private static String createTemplate(
       Resources resources,
       AgentsClient agents,
       OfficialImage image,
       String imageUrl,
-      ModelConfig modelConfig) {
-    JsonNode compute = agents.templateConfig().path("default_compute");
+      String modelUrl,
+      String model,
+      String key,
+      Integer cpu,
+      Integer memory) {
+    if (!image.isMedia()) {
+      JsonNode compute = agents.templateConfig().path("default_compute");
+      cpu = compute.path("cpu").asInt();
+      memory = compute.path("memory_mib").asInt();
+    }
     TemplateCreateRequest.Builder request =
         TemplateCreateRequest.builder()
             .name(
                 image.imageName() + "-web-preview-" + UUID.randomUUID().toString().substring(0, 8))
             .image(image)
-            .cpuCount(compute.path("cpu").asInt())
-            .memoryMB(compute.path("memory_mib").asInt());
+            .cpuCount(cpu)
+            .memoryMB(memory);
     if (!imageUrl.isEmpty()) {
       request.fromImage(imageUrl);
     }
-    if (modelConfig != null) {
+    if (!modelUrl.isEmpty() || !model.isEmpty() || !key.isEmpty()) {
       // The new template stores the same model config so the console display matches the model the
-      // instance actually uses.
-      request.modelConfig(modelConfig);
+      // instance actually uses. Media templates send a model name or key without a URL.
+      request.modelConfig(
+          ModelConfig.builder().baseUrl(modelUrl.isEmpty() ? null : modelUrl).modelId(model).apiKey(key).build());
     }
     TemplateInfo template = resources.templates.create(request.build());
     resources.ownedTemplate = template.id();
@@ -444,7 +571,9 @@ public final class SandboxWebUi implements AutoCloseable {
               .put("upstream", route.upstream().toString())
               .put("loginToken", route.loginToken())
               .put("openClaw", route.openClaw())
-              .put("autoPairOpenClaw", autoPair);
+              .put("autoPairOpenClaw", autoPair)
+              .put("media", route.media())
+              .put("healthPath", route.healthPath());
       settings.set("sandboxHeaders", PlatformHttp.JSON.valueToTree(route.headers()));
       input.write(PlatformHttp.JSON.writeValueAsBytes(settings));
       input.write('\n');

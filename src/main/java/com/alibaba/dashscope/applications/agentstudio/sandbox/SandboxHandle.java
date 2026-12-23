@@ -9,12 +9,14 @@ public final class SandboxHandle {
   private final String id;
   private final String templateId;
   private volatile SandboxConnection connection;
+  private volatile String state;
 
   SandboxHandle(SandboxesClient client, SandboxInfo info) {
     this.client = client;
     id = info.id();
     templateId = info.templateId();
     connection = info.connection();
+    state = info.state();
   }
 
   public String id() {
@@ -25,6 +27,11 @@ public final class SandboxHandle {
     return templateId;
   }
 
+  /** Last reported platform state, such as running or paused; null when the platform omits it. */
+  public String state() {
+    return state;
+  }
+
   public SandboxConnection connection() {
     return connection;
   }
@@ -32,6 +39,7 @@ public final class SandboxHandle {
   public SandboxInfo get() {
     SandboxInfo info = client.get(id);
     connection = info.connection();
+    state = info.state();
     return info;
   }
 
@@ -44,7 +52,9 @@ public final class SandboxHandle {
   }
 
   public SandboxHandle resume(SandboxesClient.ConnectionOptions options) {
-    connection = client.resume(id, options).connection();
+    SandboxHandle resumed = client.resume(id, options);
+    connection = resumed.connection();
+    state = resumed.state();
     return this;
   }
 

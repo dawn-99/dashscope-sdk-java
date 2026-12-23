@@ -12,10 +12,11 @@ const privateHeaders = new Set([
 ]);
 
 export function createPreviewServer({
-  upstream, upstreamCookie, sandboxHeaders = {}, gatewayAuthorization, entryPath, sessionCookie, entryLocation = '/', approvePairing,
+  upstream, upstreamCookie, sandboxHeaders = {}, gatewayAuthorization, entryPath, sessionCookie, entryLocation = '/', approvePairing, media = false,
 }) {
   let entry = entryPath;
   const expectedCookie = Buffer.from(sessionCookie);
+  const sessionCookieName = sessionCookie.split('=', 1)[0] + '=';
   const transport = upstream.protocol === 'https:' ? https : http;
   const server = http.createServer(forwardHttp);
   server.on('upgrade', forwardWebSocket);
@@ -35,19 +36,39 @@ export function createPreviewServer({
     });
   }
 
-  function toUpstream(request, { inspectHandshake = false, readAvatar = false } = {}) {
+  function toUpstream(request, { inspectHandshake = false, readAvatar = false, navigation = false } = {}) {
     const headers = { ...request.headers, host: upstream.host };
     for (const name of Object.keys(headers)) {
       if (privateHeaders.has(name) || name.startsWith('x-forwarded-')) delete headers[name];
     }
     if (headers.origin) headers.origin = upstream.origin;
+    if (media) {
+      // 媒体应用保留自己的登录会话；只剥离本预览的会话 Cookie。Cookie 按主机隔离，
+      // 因此 127.0.0.1 上同一应用的两个预览会共享它们。
+      const localOrigin = 'http://' + request.headers.host;
+      const cookies = (request.headers.cookie ?? '').split(';').map(cookie => cookie.trim())
+        .filter(cookie => cookie && !cookie.startsWith(sessionCookieName));
+      if (cookies.length) headers.cookie = cookies.join('; ');
+      if (request.headers.referer?.startsWith(localOrigin + '/')) {
+        headers.referer = upstream.origin + request.headers.referer.slice(localOrigin.length);
+      }
+      // 页面导航必须取回完整文档；过期的缓存条目可能带有 FC 之前的下载头。
+      if (navigation) {
+        delete headers['if-none-match'];
+        delete headers['if-modified-since'];
+      }
+    }
     // 配对握手需要读取 Gateway 的文本帧。
     if (inspectHandshake) delete headers['sec-websocket-extensions'];
     if (upstreamCookie) headers.cookie = upstreamCookie;
     const authorization = request.headers.authorization;
-    // OpenClaw 的头像请求使用设备凭据，由 Gateway 校验其身份及权限。
-    if (gatewayAuthorization && (authorization === gatewayAuthorization
+    if (media) {
+      // 媒体应用保留自己的登录态（ArcReel 每次 API 调用都带自己的 bearer
+      // token）；代理不为媒体应用持有平台凭据，浏览器送来的就是应用自己的凭据。
+      if (authorization) headers.authorization = authorization;
+    } else if (gatewayAuthorization && (authorization === gatewayAuthorization
         || (readAvatar && /^Bearer +[A-Za-z0-9._~+/-]+=*$/i.test(authorization ?? '')))) {
+      // OpenClaw 的头像请求使用设备凭据，由 Gateway 校验其身份及权限。
       headers.authorization = authorization;
     }
     Object.assign(headers, sandboxHeaders);
@@ -78,14 +99,25 @@ export function createPreviewServer({
 
     const readAvatar = (request.method === 'GET' || request.method === 'HEAD')
       && /^\/avatar\/[A-Za-z0-9_-]+(?:\?|$)/.test(request.url);
-    const proxy = toUpstream(request, { readAvatar });
+    const navigation = media && request.method === 'GET'
+      && (['document', 'iframe'].includes(request.headers['sec-fetch-dest'])
+        || /text\/html/.test(request.headers['accept'] ?? ''));
+    const proxy = toUpstream(request, { readAvatar, navigation });
     proxy.on('response', remote => {
-      const headers = { ...remote.headers, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
-      delete headers['set-cookie'];
+      // 媒体应用页面（Toonflow）在同源 GET 请求上用 Referer 向应用证明来源，
+      // 而浏览器此时不带 Origin；`origin` 仍不会泄露一次性入口路径。
+      const headers = {
+        ...remote.headers, 'cache-control': 'no-store', 'referrer-policy': media ? 'origin' : 'no-referrer',
+      };
+      if (!media) delete headers['set-cookie'];
+      const page = /^(text\/html|application\/xhtml\+xml)\b/i.test(headers['content-type'] ?? '');
       // FC 给页面附加裸 attachment，保留应用返回的带文件名下载。
-      if (headers['content-disposition']?.trim().toLowerCase() === 'attachment') {
+      if (headers['content-disposition']?.trim().toLowerCase() === 'attachment'
+          || (media && (page || remote.statusCode === 304))) {
         delete headers['content-disposition'];
       }
+      // 无响应体的 304 不能沿用 FC 的通用 MIME 类型。
+      if (media && remote.statusCode === 304) delete headers['content-type'];
       if (headers.location) {
         try {
           const redirect = new URL(headers.location, upstream);
@@ -254,7 +286,7 @@ function parseFrame(bytes) {
 async function start() {
   const input = createInterface({ input: process.stdin });
   const lines = input[Symbol.asyncIterator]();
-  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw } =
+  const { upstream: address, loginToken, sandboxHeaders, openClaw, autoPairOpenClaw, media, healthPath } =
     JSON.parse((await lines.next()).value);
   const approvePairing = openClaw && autoPairOpenClaw ? requestId => {
     console.log(requestId);
@@ -266,22 +298,38 @@ async function start() {
   } : undefined;
   if (!approvePairing) input.close();
   const upstream = new URL(address);
-  const loginUrl = new URL('/', upstream);
-  if (!openClaw) loginUrl.searchParams.set('token', loginToken);
-  const login = await fetch(loginUrl, {
-    headers: sandboxHeaders,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(15_000),
-  });
-  const upstreamCookie = openClaw ? ''
-    : login.headers.getSetCookie().map(cookie => cookie.split(';', 1)[0]).join('; ');
-  await login.body?.cancel();
-  const ready = openClaw
-    ? login.ok && login.headers.get('content-type')?.startsWith('text/html')
-    : login.status === 303 && upstreamCookie;
+  let upstreamCookie = '';
+  let ready;
+  let status;
+  if (media) {
+    // 平台已经启动了应用；只需确认端口上应用的健康检查可以应答。
+    const probe = await fetch(new URL(healthPath || '/', upstream), {
+      headers: sandboxHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    await probe.body?.cancel();
+    status = probe.status;
+    ready = status === 200;
+  } else {
+    const loginUrl = new URL('/', upstream);
+    if (!openClaw) loginUrl.searchParams.set('token', loginToken);
+    const login = await fetch(loginUrl, {
+      headers: sandboxHeaders,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    upstreamCookie = openClaw ? ''
+      : login.headers.getSetCookie().map(cookie => cookie.split(';', 1)[0]).join('; ');
+    await login.body?.cancel();
+    status = login.status;
+    ready = openClaw
+      ? login.ok && login.headers.get('content-type')?.startsWith('text/html')
+      : login.status === 303 && upstreamCookie;
+  }
   if (!ready) {
     input.close();
-    console.error('原生 Web UI 启动检查失败。HTTP ' + login.status);
+    console.error((media ? '原生 Web UI 应用端口未就绪。' : '原生 Web UI 启动检查失败。') + 'HTTP ' + status);
     process.exitCode = 1;
     return;
   }
@@ -293,7 +341,7 @@ async function start() {
   const gatewayAuthorization = openClaw ? 'Bearer ' + loginToken : undefined;
   const server = createPreviewServer({
     upstream, upstreamCookie, sandboxHeaders, gatewayAuthorization, entryPath, sessionCookie, entryLocation,
-    approvePairing,
+    approvePairing, media,
   });
   server.on('error', () => {
     input.close();
